@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>建筑模型 - 等间距分层爆炸</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: "Microsoft YaHei", sans-serif; }
+        #info { position: absolute; top: 20px; left: 20px; color: #333; background: rgba(255,255,255,0.8); padding: 10px 20px; border-radius: 8px; pointer-events: none; z-index: 10; }
+        #status { position: absolute; top: 20px; right: 20px; color: #fff; background: #e67e22; padding: 10px 20px; border-radius: 8px; z-index: 10; font-size: 16px; }
+        #controls { position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%); display: flex; gap: 20px; align-items: center; z-index: 10; background: rgba(255,255,255,0.9); padding: 15px 25px; border-radius: 40px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }
+        button { padding: 12px 30px; font-size: 18px; cursor: pointer; background: #007bff; color: white; border: none; border-radius: 30px; transition: all 0.3s ease; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        button:hover:not(:disabled) { background: #0056b3; }
+        button.reset-btn { background: #6c757d; }
+        button.reset-btn:hover:not(:disabled) { background: #5a6268; }
+        .slider-group { display: flex; align-items: center; gap: 10px; color: #333; font-size: 16px; }
+        input[type="range"] { width: 120px; cursor: pointer; }
+        #strengthValue { display: inline-block; width: 35px; text-align: center; }
+        .part-label {
+            color: #ffffff;
+            font-size: 14px;
+            background: rgba(0, 0, 0, 0.75);
+            padding: 4px 12px;
+            border-radius: 4px;
+            white-space: nowrap;
+            transform: translate(-50%, -100%);
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="info">🖱️ 鼠标拖动旋转视角 | 📜 滚轮缩放 | 🖱️ 右键平移</div>
+    <div id="status">⏳ 模型加载中...</div>
+    <div id="controls">
+        <button id="explodeBtn" disabled>💥 等距炸开</button>
+        <button id="resetBtn" disabled>🔄 组合还原</button>
+        <div class="slider-group">
+            <label for="strengthSlider">展开宽度</label>
+            <input type="range" id="strengthSlider" min="0.2" max="3" step="0.1" value="1.0">
+            <span id="strengthValue">1.0</span>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script src="https://cdn.bootcdn.net/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+        const gsap = window.gsap;
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0xf0f0f0);
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(25, 15, 30);
+        camera.lookAt(15, 2, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const labelRenderer = new CSS2DRenderer();
+        labelRenderer.setSize(window.innerWidth, window.innerHeight);
+        labelRenderer.domElement.style.position = 'absolute';
+        labelRenderer.domElement.style.top = '0px';
+        labelRenderer.domElement.style.pointerEvents = 'none';
+        document.body.appendChild(labelRenderer.domElement);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+        dirLight.position.set(20, 30, 20);
+        scene.add(dirLight);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.target.set(15, 2, 0);
+        controls.update();
+
+        let buildingModel = null;
+        let isExploded = false;
+        let isAnimating = false;
+        const partData = [];
+        let modelCenterX = 0;
+
+        const statusDiv = document.getElementById('status');
+        const explodeBtn = document.getElementById('explodeBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const strengthSlider = document.getElementById('strengthSlider');
+        const strengthValue = document.getElementById('strengthValue');
+
+        strengthSlider.addEventListener('input', () => {
+            strengthValue.textContent = parseFloat(strengthSlider.value).toFixed(1);
+        });
+
+        // --- 等间距均匀分布 ---
+        function getTargetX(item, strength) {
+            const totalParts = partData.length;
+            if (totalParts === 1) return item.originalX;
+
+            // 总展开宽度：基础6米 + 强度×14米
+            const totalSpread = 6.0 + strength * 14.0;
+            const ratio = item.order / (totalParts - 1);
+            const targetWorldX = modelCenterX - totalSpread / 2 + ratio * totalSpread;
+            const deltaX = targetWorldX - item.initialWorldX;
+            return item.originalX + deltaX;
+        }
+
+        const loader = new GLTFLoader();
+        loader.load(
+            './building.glb',  // ⚠️ 改成你的文件名
+            (gltf) => {
+                buildingModel = gltf.scene;
+                scene.add(buildingModel);
+
+                const xValues = [];
+                buildingModel.traverse((child) => {
+                    if (child.isMesh) {
+                        const worldPos = new THREE.Vector3();
+                        child.getWorldPosition(worldPos);
+                        xValues.push(worldPos.x);
+                    }
+                });
+                if (xValues.length > 0) {
+                    modelCenterX = xValues.reduce((a, b) => a + b, 0) / xValues.length;
+                }
+
+                buildingModel.traverse((child) => {
+                    if (child.isMesh) {
+                        const name = child.name || '构件';
+                        const div = document.createElement('div');
+                        div.className = 'part-label';
+                        div.textContent = name.replace(/_/g, ' ');
+                        const label = new CSS2DObject(div);
+                        const worldPos = new THREE.Vector3();
+                        child.getWorldPosition(worldPos);
+                        label.position.copy(worldPos);
+                        label.position.y += 0.5;
+                        child.add(label);
+
+                        partData.push({
+                            mesh: child,
+                            originalX: child.position.x,
+                            initialWorldX: worldPos.x
+                        });
+                    }
+                });
+
+                partData.sort((a, b) => a.initialWorldX - b.initialWorldX);
+                partData.forEach((item, index) => { item.order = index; });
+
+                console.log('✅ 模型加载成功，构件总数：', partData.length);
+                console.log('📐 模型中心 X：', modelCenterX.toFixed(2));
+
+                statusDiv.textContent = '✅ 模型就绪';
+                statusDiv.style.background = '#27ae60';
+                explodeBtn.disabled = false;
+            },
+            (progress) => {
+                const pct = (progress.loaded / progress.total * 100).toFixed(1);
+                statusDiv.textContent = `⏳ 加载中 ${pct}%`;
+            },
+            (error) => {
+                console.error('❌ 模型加载失败：', error);
+                statusDiv.textContent = '❌ 加载失败';
+                statusDiv.style.background = '#e74c3c';
+            }
+        );
+
+        function doExplode(strength) {
+            console.log(`💥 等距炸开（宽度系数=${strength}）...`);
+            partData.forEach((item) => {
+                const targetX = getTargetX(item, strength);
+                gsap.to(item.mesh.position, {
+                    x: targetX,
+                    duration: 0.8,
+                    ease: "power2.out"
+                });
+            });
+        }
+
+        function explodeModel() {
+            if (!buildingModel || isAnimating || isExploded || partData.length === 0) return;
+            isAnimating = true;
+            doExplode(parseFloat(strengthSlider.value));
+            setTimeout(() => {
+                isAnimating = false;
+                isExploded = true;
+                explodeBtn.disabled = true;
+                resetBtn.disabled = false;
+            }, 900);
+        }
+
+        function resetModel() {
+            if (!buildingModel || isAnimating || !isExploded || partData.length === 0) return;
+            isAnimating = true;
+            partData.forEach((item) => {
+                gsap.to(item.mesh.position, {
+                    x: item.originalX,
+                    duration: 0.8,
+                    ease: "power2.in"
+                });
+            });
+            setTimeout(() => {
+                isAnimating = false;
+                isExploded = false;
+                resetBtn.disabled = true;
+                explodeBtn.disabled = false;
+            }, 900);
+        }
+
+        strengthSlider.addEventListener('input', () => {
+            strengthValue.textContent = parseFloat(strengthSlider.value).toFixed(1);
+            if (isExploded && !isAnimating && partData.length > 0) {
+                doExplode(parseFloat(strengthSlider.value));
+            }
+        });
+
+        explodeBtn.addEventListener('click', explodeModel);
+        resetBtn.addEventListener('click', resetModel);
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+            labelRenderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            labelRenderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
